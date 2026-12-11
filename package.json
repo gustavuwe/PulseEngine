@@ -1,0 +1,22 @@
+{
+  "name": "pulseengine",
+  "version": "1.0.0",
+  "description": "",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/apps/server.ts",
+    "build": "tsc",
+    "start": "node dist/apps/server.js"
+  },
+  "dependencies": {
+    "@fastify/type-provider-typebox": "^6.3.0",
+    "fastify": "^5.12.7",
+    "ioredis": "^6.0.0",
+    "typebox": "^1.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}
