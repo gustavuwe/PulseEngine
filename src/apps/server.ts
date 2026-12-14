@@ -5,7 +5,7 @@ import { Redis } from 'ioredis'
 import { redis } from '../config/redis.js'
 
 const app = Fastify({
-  logger: true,
+  logger: false,
 })
 
 app.post('/api/v1/telemetry', {
@@ -15,9 +15,12 @@ app.post('/api/v1/telemetry', {
 }, async (request, reply) => {
   const body = request.body as TelemetryDTO
 
-  await redis.xadd("stream:telemetry:engine", "MAXLEN", "~", "100000", "*", "service_id", body.service_id, "metric_name", body.metric_name, "value", body.value.toString(), "status", body.status.toString(), "timestamp", body.timestamp.toString())
+  const streamId = await redis.xadd("stream:telemetry:engine", "MAXLEN", "~", "100000", "*", "service_id", body.service_id, "metric_name", body.metric_name, "value", body.value.toString(), "status", body.status.toString(), "timestamp", body.timestamp.toString())
 
-  return reply.status(202).send("Acceppted")
+  return reply.status(202).send({
+    status: "accepted",
+    streamId
+  })
 })
 
 const start = async () => {
