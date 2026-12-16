@@ -1,8 +1,6 @@
 import Fastify from 'fastify'
-import Value from 'typebox/value'
-import { TelemetrySchema, type TelemetryDTO } from '../schemas/telemetry.schema.js'
-import { Redis } from 'ioredis'
-import { redis } from '../config/redis.js'
+import { TelemetrySchema, type TelemetryDTO } from '../../schemas/telemetry.schema.js'
+import { redis } from '../../config/redis.js'
 
 const app = Fastify({
   logger: false,

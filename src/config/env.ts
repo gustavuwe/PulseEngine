@@ -23,7 +23,6 @@ const parsedEnv = {
   REDIS_PORT: process.env.REDIS_PORT ? Number(process.env.REDIS_PORT) : undefined
 };
 
-// Preenche defaults e valida usando TypeBox Value
 const converted = Value.Default(EnvSchema, parsedEnv);
 
 if (!Value.Check(EnvSchema, converted)) {
