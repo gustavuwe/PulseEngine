@@ -1,23 +1,14 @@
 import { pool } from "../../config/db.js";
 import { redis } from "../../config/redis.js";
+import { createTelemetryRollupsTable } from "../../db/createTable.js";
+import { saveRollupsPostgres } from "../../db/rollupsRepository.js";
 import type { EntryPayload } from "../../types/index.js";
+import { BatchFlusher } from "./batch-flusher.js";
+
+const flusher = new BatchFlusher();
 
 try {
-  await pool.query(
-    `
-    CREATE TABLE IF NOT EXISTS telemetry_events (
-      id BIGSERIAL PRIMARY KEY,
-      service_id TEXT NOT NULL,
-      metric_name TEXT NOT NULL,
-      value DOUBLE PRECISION NOT NULL,
-      status INTEGER NOT NULL,
-      timestamp BIGINT NOT NULL
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_telemetry_service_ts
-    ON telemetry_events (service, ts);
-  `
-);
+  await createTelemetryRollupsTable(pool);
 
   await redis.xgroup("CREATE", "stream:telemetry:engine", "group:workers", "$", "MKSTREAM");
 } catch (err) {
@@ -52,8 +43,7 @@ while (running) {
   );
 
   if (data) {
-    const ids = data.flatMap(([, entries]) => entries.map(([id]) => id));
-    console.log(ids)
+    const dataIds = data.flatMap(([, entries]) => entries.map(([id]) => id));
     const entries: EntryPayload[] = [];
 
     for (const stream of data) {
@@ -79,38 +69,41 @@ while (running) {
           timestamp: Number(obj.timestamp)
         })
       };
-
-      const services_id: string[] = [];
-      const metrics_names: string[] = [];
-      const values: number[] = [];
-      const status: number[] = [];
-      const timestamps: number[] = [];
-
-      for (const e of entries) {
-        services_id.push(e.service_id);
-        metrics_names.push(e.metric_name);
-        values.push(e.value);
-        status.push(e.status);
-        timestamps.push(e.timestamp);
-      };
     }
 
-    await pool.query(
-      `
-      INSERT INTO telemetry_events (service_id, metric_name, value, status, timestamp)
-      SELECT * FROM UNNEST (
-        $1::text[],
-        $2::text[],
-        $3::float8[],
-        $4::int[],
-        $5::bigint[]
-      )
-        `
-    );
+    if (entries.length > 0) {
+      console.log(`[BATCH]: +${entries.length} acumulated events`);
+      flusher.addBatch(entries, dataIds);
+    }
+  }
 
+  if (flusher.shouldFlush()) {
+    const { buckets, ids } = flusher.getPendingBatch();
+    console.log("[FLUSH]: FLUSHING BATCHS")
+
+    try {
+      await saveRollupsPostgres(pool, buckets)
+      if (ids.length > 0) {
+        await redis.xack("stream:telemetry:engine", "group:workers", ...ids);
+      }
+      flusher.clear();
+    } catch (err) {
+      console.error("[FLUSH] ERROR: ", err);
+    }
+  }
+}
+
+if (flusher.hasPending()) {
+  const { buckets, ids } = flusher.getPendingBatch();
+
+  try {
+    await saveRollupsPostgres(pool, buckets)
     await redis.xack("stream:telemetry:engine", "group:workers", ...ids);
-
+    flusher.clear();
+  } catch (err) {
+    console.error("[FLUSH ERROR]: ", err);
   }
 }
 
 await redis.quit();
+await pool.end();

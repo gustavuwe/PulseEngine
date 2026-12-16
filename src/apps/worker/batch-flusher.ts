@@ -29,7 +29,8 @@ export class BatchFlusher {
           min: entry.value,
           max: entry.value,
           errorCount: 0,
-        }
+        };
+        this.buckets.set(key, bucket);
       }
 
       bucket.count += 1;
@@ -37,7 +38,7 @@ export class BatchFlusher {
 
       bucket.min = Math.min(bucket.min, entry.value);
       bucket.max = Math.max(bucket.max, entry.value);
-      bucket.errorCount += (entry.status >= 400 ? 1 : 0);
+      bucket.errorCount += (entry.status === 0 ? 1 : 0);
     }
 
     for (const id of ids) {
@@ -46,14 +47,12 @@ export class BatchFlusher {
   }
 
   shouldFlush(): boolean {
-    if (this.pendingIds.length > 0) {
-      return false
-    }
+    if (this.pendingIds.length === 0) return false;
 
-    return (
-      this.pendingIds.length >= this.maxBatchSize ||
-      Date.now() - this.lastFlushAt >= this.windowMs
-    )
+    const isTimeUp = Date.now() - this.lastFlushAt >= this.windowMs;
+    const isBatchFull = this.pendingIds.length >= this.maxBatchSize;
+
+    return isTimeUp || isBatchFull;
   }
 
   getPendingBatch(): { buckets: MetricBucket[]; ids: string[] } {
@@ -76,19 +75,3 @@ export class BatchFlusher {
     return this.pendingIds.length > 0
   }
 }
-
-await pool.query(`
-  CREATE TABLE IF NOT EXISTS telemetry_rollups (
-    window_start BIGINT NOT NULL,
-    service_id TEXT NOT NULL,
-    metric_name TEXT NOT NULL,
-    PRIMARY KEY (window start, service id, metric name),
-    event_count INTEGER NOT NULL,
-    value_sum DOUBLE PRECISION NOT NULL,
-    value_avg DOUBLE PRECISION NOT NULL,
-    value_min DOUBLE PRECISION NOT NULL,
-    value_max DOUBLE PRECISION NOT NULL,
-    error_count INTEGER NOT NULL,
-    error_rate DOUBLE PRECISION NOT NULL
-  )
-`);
