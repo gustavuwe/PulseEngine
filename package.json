@@ -6,10 +6,13 @@
   "scripts": {
     "dev": "tsx watch src/apps/server.ts",
     "build": "tsc",
-    "start": "node dist/apps/server.js"
+    "start": "node dist/apps/server.js",
+    "db:migrate": "docker exec -i postgres psql -U postgres -d pulseengine < src/scripts/migrate.sql"
   },
   "dependencies": {
     "@fastify/type-provider-typebox": "^6.3.0",
+    "@grpc/grpc-js": "^1.14.7",
+    "@grpc/proto-loader": "^0.8.1",
     "fastify": "^5.12.7",
     "ioredis": "^6.0.0",
     "pg": "^8.23.1",

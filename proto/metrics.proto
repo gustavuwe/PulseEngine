@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package metrics;
+
+service MetricsService {
+  rpc GetMetrics (MetricRequest) returns (MetricResponse);
+}
+
+message MetricRequest {
+  string service_id = 1;
+  int64 start_time = 2; // epoch ms (BIGINT no Postgres)
+  int64 end_time = 3;   // epoch ms (BIGINT no Postgres)
+}
+
+message MetricResponse {
+  double average_value = 1;
+  int64 total_events = 2;
+}
