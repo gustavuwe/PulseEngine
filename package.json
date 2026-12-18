@@ -4,9 +4,13 @@
   "description": "",
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/apps/server.ts",
+    "dev": "tsx watch src/apps/gateway/server.ts",
+    "dev:worker": "tsx watch src/apps/worker/consumer.ts",
+    "dev:grpc": "tsx watch src/grpc/server.ts",
+    "grpc:client": "tsx src/grpc/client.ts",
+    "load-test": "tsx scripts/load-test.ts",
     "build": "tsc",
-    "start": "node dist/apps/server.js",
+    "start": "node dist/apps/gateway/server.js",
     "db:migrate": "docker exec -i postgres psql -U postgres -d pulseengine < src/scripts/migrate.sql"
   },
   "dependencies": {

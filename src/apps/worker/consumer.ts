@@ -1,6 +1,5 @@
 import { pool } from "../../config/db.js";
 import { redis } from "../../config/redis.js";
-import { createTelemetryRollupsTable } from "../../db/createTable.js";
 import { saveRollupsPostgres } from "../../db/rollupsRepository.js";
 import type { EntryPayload } from "../../types/index.js";
 import { BatchFlusher } from "./batch-flusher.js";
@@ -8,8 +7,6 @@ import { BatchFlusher } from "./batch-flusher.js";
 const flusher = new BatchFlusher();
 
 try {
-  await createTelemetryRollupsTable(pool);
-
   await redis.xgroup("CREATE", "stream:telemetry:engine", "group:workers", "$", "MKSTREAM");
 } catch (err) {
   if (!(err instanceof Error && err.message.includes("BUSYGROUP"))) {
