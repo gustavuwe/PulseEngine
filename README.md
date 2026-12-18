@@ -1,6 +1,8 @@
+🇧🇷 [Versão em Português](./README.pt-br.md)
+
 # PulseEngine
 
-Pipeline assíncrono de ingestão e agregação de telemetria que desacopla o recebimento HTTP da escrita em banco relacional usando Redis Streams, batching em memória com janelas de 5 segundos, PostgreSQL particionado por dia e leitura interna via gRPC.
+Asynchronous telemetry ingestion and aggregation pipeline that decouples HTTP ingestion from relational database writes using Redis Streams, in-memory 5-second window batching, daily range-partitioned PostgreSQL tables, and an internal gRPC read layer.
 
 ![Node.js](https://img.shields.io/badge/Node.js-26-339933?logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-7.0-3178C6?logo=typescript&logoColor=white)
@@ -9,100 +11,100 @@ Pipeline assíncrono de ingestão e agregação de telemetria que desacopla o re
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16.16-4169E1?logo=postgresql&logoColor=white)
 ![gRPC](https://img.shields.io/badge/gRPC-Protobuf-244C5A?logo=grpc&logoColor=white)
 
-🎥 **[Assista ao breakdown da arquitetura no YouTube (11 min)](https://youtu.be/iVKjE9aZIvA?si=G-fFkrEM4Wdq8FeW)**
+🎥 **[Watch the architecture breakdown on YouTube (11 min, PT-BR)](https://youtu.be/iVKjE9aZIvA?si=G-fFkrEM4Wdq8FeW)**
 
 ---
 
-## Arquitetura
+## Architecture
 
-![Arquitetura do PulseEngine](./docs/architecture.png)
+![PulseEngine Architecture](./docs/architecture.png)
 
-O sistema divide o tráfego em três fluxos isolados:
+Traffic is split into three isolated flows:
 
-1. **Ingestão (REST — Fastify):** `POST /api/v1/telemetry` valida o payload com TypeBox, grava o evento no Redis Stream `stream:telemetry:engine` com `XADD ... MAXLEN ~ 100000` e responde imediatamente `202 Accepted` com o `streamId`. Nenhuma conexão com o PostgreSQL é aberta no caminho da requisição.
-2. **Processamento e Batching (Worker — Redis Streams → PostgreSQL):** O consumidor (`group:workers`) lê blocos de até 200 eventos via `XREADGROUP ... COUNT 200 BLOCK 2000` e acumula os dados em memória (`BatchFlusher`), agregando por janela de `5000 ms`, `service_id` e `metric_name` (`event_count`, `value_sum`, `value_min`, `value_max`, `error_count`). A cada 5 segundos ou 10.000 eventos acumulados, persiste todo o lote em uma única instrução `INSERT ... SELECT * FROM UNNEST(...) ON CONFLICT DO UPDATE` e só executa `XACK` após o commit no PostgreSQL.
-3. **Leitura Interna (gRPC — Protobuf):** O serviço `MetricsService.GetMetrics` (`proto/metrics.proto`) consulta os rollups agregados na tabela particionada `telemetry_rollups` filtrando por `service_id` e intervalo de `window_start`, retornando `average_value` e `total_events` em payload binário para consumidores internos.
-
----
-
-## O Problema (Por que não escrever direto no banco?)
-
-Colocar o PostgreSQL no caminho crítico de uma rota de telemetria gera gargalos previsíveis sob picos de tráfego:
-
-- **Saturação de pool de conexões:** Cada `POST` bloqueado aguardando `INSERT` segura uma conexão do pool. Em bursts de centenas de requisições simultâneas, o pool esgota, filas de espera crescem e a latência da borda degrada em cascata.
-- **Overhead de escrita por evento:** Cada `INSERT` individual paga o custo de parser SQL, planejamento, atualização de índices B-Tree, geração de WAL e sincronização em disco (`fsync`). Em telemetria de alta frequência, gravar evento a evento desperdiça I/O para armazenar dados que quase sempre serão consultados de forma agregada.
-- **Contenção entre escrita e leitura:** Picos de ingestão competem por CPU, buffers compartilhados e locks com as consultas analíticas, aumentando a variância de latência nos dois lados.
-
-Desacoplar com Redis Streams + rollups em batch transforma milhares de eventos brutos em poucas linhas pré-agregadas por janela de 5 segundos antes de tocar o PostgreSQL.
+1. **Ingestion (REST — Fastify):** `POST /api/v1/telemetry` validates the payload with TypeBox, appends the event to the `stream:telemetry:engine` Redis Stream via `XADD ... MAXLEN ~ 100000`, and immediately returns `202 Accepted` with the `streamId`. No PostgreSQL connection is touched on the request path.
+2. **Processing and Batching (Worker — Redis Streams → PostgreSQL):** The consumer (`group:workers`) reads chunks of up to 200 events via `XREADGROUP ... COUNT 200 BLOCK 2000` and aggregates them in memory (`BatchFlusher`) by `5000 ms` window, `service_id`, and `metric_name` (`event_count`, `value_sum`, `value_min`, `value_max`, `error_count`). Every 5 seconds or 10,000 accumulated events, it flushes the entire batch in a single `INSERT ... SELECT * FROM UNNEST(...) ON CONFLICT DO UPDATE` statement and only calls `XACK` after PostgreSQL commits.
+3. **Internal Read Layer (gRPC — Protobuf):** `MetricsService.GetMetrics` (`proto/metrics.proto`) queries pre-aggregated rollups from the partitioned `telemetry_rollups` table by `service_id` and `window_start` range, returning `average_value` and `total_events` over binary Protobuf for internal services.
 
 ---
 
-## Decisões de Arquitetura & Trade-offs
+## The Problem (Why not write directly to the database?)
 
-| Decisão | O que resolve | Trade-off assumido |
+Putting PostgreSQL on the critical path of a telemetry ingestion endpoint creates predictable bottlenecks under traffic spikes:
+
+- **Connection pool exhaustion:** Every `POST` blocked on an `INSERT` holds a pool connection. During bursts of hundreds of concurrent requests, the pool saturates, wait queues grow, and edge latency degrades in a cascade.
+- **Per-event write overhead:** Each individual `INSERT` pays for SQL parsing, planning, B-Tree index updates, WAL generation, and disk sync (`fsync`). For high-frequency telemetry, writing row by row burns I/O to store raw events that will almost always be queried as aggregates.
+- **Read/write contention:** Ingestion spikes compete for CPU, shared buffers, and locks with analytical queries, increasing latency variance on both paths.
+
+Decoupling ingestion with Redis Streams and in-memory rollups collapses thousands of raw events into a handful of pre-aggregated rows per 5-second window before touching PostgreSQL.
+
+---
+
+## Architecture Decisions & Trade-offs
+
+| Decision | What it solves | Accepted trade-off |
 | :--- | :--- | :--- |
-| **Redis Streams + `202 Accepted`** | Remove o PostgreSQL do caminho crítico da API, mantendo a ingestão desacoplada e com resposta rápida sob burst. | **Consistência eventual:** um evento aceito com `202` só aparece nas consultas gRPC após o flush do worker (até 5 segundos). |
-| **Batching em memória + `XACK` pós-commit + *Graceful Shutdown* + `MAXLEN ~ 100000`** | Reduz milhares de escritas individuais a um único `INSERT ... UNNEST` idempotente; garante entrega *at-least-once* confirmando o stream somente após persistência; `SIGINT`/`SIGTERM` drena o buffer em memória antes de encerrar; `MAXLEN ~` limita crescimento de RAM no Redis. | Em crash abrupto (`SIGKILL`) antes do flush, os eventos permanecem no PEL (*Pending Entries List*) e exigem reprocessamento/claim (o `ON CONFLICT DO UPDATE` soma valores, então reentrega duplicada requer cuidado ou deduplicação adicional em cenários críticos). Com `MAXLEN ~`, se o worker ficar parado por tempo suficiente para exceder ~100k mensagens, entradas antigas são descartadas. |
-| **Particionamento `RANGE` diário (`window_start`) + índice composto `(service_id, window_start DESC)`** | Permite *Partition Pruning* em consultas por intervalo de tempo, mantém índices ativos menores em memória e simplifica retenção futura via `DROP TABLE` de partições antigas em vez de `DELETE` + `VACUUM`. | Exige rotina operacional para criar novas partições diárias antecipadamente (atualmente cobertas pela partição `DEFAULT` como fallback) e obriga a chave de particionamento (`window_start`) a compor `PRIMARY KEY` e `UNIQUE`. |
-| **Limite explícito de `pg.Pool` (`max: 10`, `idleTimeoutMillis: 30000`, `connectionTimeoutMillis: 5000`)** | Evita explosão de conexões no PostgreSQL sob concorrência, libera conexões ociosas após 30s e falha rápido após 5s em vez de travar indefinidamente quando o banco está indisponível. | Se a carga concorrente de leitura/escrita ultrapassar 10 conexões ativas por mais de 5s, novas queries falham com timeout em vez de enfileirar indefinidamente. |
-| **gRPC + Protobuf na leitura interna vs. REST na borda externa** | REST/JSON na borda facilita integração de qualquer cliente externo ou agente de coleta; gRPC + Protobuf na comunicação serviço-a-serviço reduz overhead de serialização e impõe contrato tipado (`proto/metrics.proto`). | Adiciona etapa de gerenciamento de arquivo `.proto`, menos imediato para depuração manual via `curl` do que HTTP/JSON. |
+| **Redis Streams + `202 Accepted`** | Removes PostgreSQL from the API request path, keeping ingestion decoupled with low response latency under bursts. | **Eventual consistency:** an event accepted with `202` only becomes visible to gRPC queries after the worker flushes (up to 5 seconds). |
+| **In-memory batching + post-commit `XACK` + Graceful Shutdown + `MAXLEN ~ 100000`** | Collapses thousands of individual writes into one `INSERT ... UNNEST` statement; preserves *at-least-once* delivery by acknowledging the stream only after persistence; `SIGINT`/`SIGTERM` drains the in-memory buffer before exiting; `MAXLEN ~` caps Redis memory usage. | On an abrupt crash (`SIGKILL`) before flush, events stay in the PEL (*Pending Entries List*) and require claiming/reprocessing (`ON CONFLICT DO UPDATE` adds counters, so duplicate redelivery requires extra deduplication if exact-once semantics are needed). With `MAXLEN ~`, if the worker stays down long enough to exceed ~100k messages, older entries are trimmed. |
+| **Daily `RANGE` partitioning (`window_start`) + composite index `(service_id, window_start DESC)`** | Enables Partition Pruning on time-range queries, keeps active indexes smaller in memory, and allows future retention via `DROP TABLE` on old partitions instead of `DELETE` + `VACUUM`. | Requires operational automation to pre-create daily partitions ahead of time (currently backed by a `DEFAULT` partition as fallback) and forces the partition key (`window_start`) into `PRIMARY KEY` and `UNIQUE` constraints. |
+| **Explicit `pg.Pool` bounds (`max: 10`, `idleTimeoutMillis: 30000`, `connectionTimeoutMillis: 5000`)** | Prevents connection exhaustion on PostgreSQL under concurrency, releases idle connections after 30s, and fails fast after 5s instead of hanging indefinitely if the database is unreachable. | If concurrent read/write demand exceeds 10 active connections for more than 5s, new queries fail with a timeout rather than queuing indefinitely. |
+| **gRPC + Protobuf for internal reads vs. REST at the external edge** | REST/JSON at the edge simplifies integration for external clients and telemetry agents; gRPC + Protobuf between internal services lowers serialization overhead and enforces a typed schema (`proto/metrics.proto`). | Adds `.proto` contract management and is less immediate to inspect manually with `curl` than HTTP/JSON. |
 
 ---
 
-## Quando NÃO usar essa arquitetura
+## When NOT to use this architecture
 
-Esta arquitetura adiciona componentes e complexidade operacional que não se justificam em qualquer cenário. Evite este desenho quando:
+This design adds moving parts and operational overhead that are not justified for every workload. Avoid it when:
 
-- **O volume de escrita é baixo ou constante:** se a aplicação recebe poucas dezenas de requisições por segundo, um `INSERT` direto no PostgreSQL com pool bem dimensionado é mais simples, barato e fácil de operar.
-- **É exigida consistência forte imediata (*read-your-own-writes*):** se o cliente precisa consultar o dado no milissegundo seguinte ao `POST`, o atraso da janela de batching (5s) e o retorno `202 Accepted` quebram o requisito funcional.
-- **O time não quer manter infraestrutura de mensageria:** introduzir Redis Streams, consumer groups, monitoramento de *lag*/PEL, criação contínua de partições e um servidor gRPC extra aumenta a superfície de falha e o custo de manutenção.
+- **Write volume is low or steady:** if the application handles a few dozen requests per second, a direct `INSERT` into PostgreSQL with a properly sized pool is simpler, cheaper, and easier to operate.
+- **Immediate strong consistency (*read-your-own-writes*) is required:** if callers must query the data milliseconds after a `POST`, the 5-second batching window and `202 Accepted` contract break that requirement.
+- **The team does not want to operate messaging infrastructure:** running Redis Streams, consumer groups, lag/PEL monitoring, ongoing partition management, and a separate gRPC server increases the failure surface and maintenance cost.
 
 ---
 
-## Benchmarks & Provas Reais (Ambiente Local)
+## Benchmarks & Real Evidence (Local Environment)
 
-Todos os dados abaixo foram coletados em execução real do pipeline completo na máquina local, sem estimativas ou extrapolações.
+All numbers below were measured from real end-to-end runs of the full pipeline on a local machine, with no estimates or extrapolations.
 
-### Ambiente Testado
+### Test Environment
 
-- **SO:** Arch Linux (Kernel `7.2.15-arch1-1`, x86_64)
+- **OS:** Arch Linux (Kernel `7.2.15-arch1-1`, x86_64)
 - **CPU:** Intel Core i7-9750H @ 2.60GHz (6 cores / 12 threads)
 - **RAM:** 15 GiB
 - **Node.js:** `v26.13.1`
-- **PostgreSQL:** `16.16` (`postgres:16-alpine` em Docker)
-- **Redis:** `8.10.3` (`redis:alpine` em Docker)
+- **PostgreSQL:** `16.16` (`postgres:16-alpine` on Docker)
+- **Redis:** `8.10.3` (`redis:alpine` on Docker)
 
-### Load Test da API de Ingestão (`scripts/load-test.ts`)
+### Ingestion API Load Test (`scripts/load-test.ts`)
 
-Execução contra `node dist/apps/gateway/server.js` (`POST /api/v1/telemetry`), disparando 5.000 eventos para `service_id: "auth"` com concorrência `100` (HTTP keep-alive) e 3 métricas rotacionadas (`latency_ms`, `cpu_usage`, `memory_mb`):
+Executed against `node dist/apps/gateway/server.js` (`POST /api/v1/telemetry`), sending 5,000 events for `service_id: "auth"` at concurrency `100` (HTTP keep-alive) across 3 rotated metrics (`latency_ms`, `cpu_usage`, `memory_mb`):
 
-| Métrica | Resultado Real |
+| Metric | Real Result |
 | :--- | :--- |
-| Total enviado | 5.000 requisições |
-| Taxa de `202 Accepted` | 5.000 / 5.000 (**100.00%**) |
-| Falhas / outros status HTTP | 0 |
-| Tempo total do burst | 700.35 ms (0.700 s) |
-| Throughput | **7.139,31 req/s** |
-| Latência média | 13.77 ms |
-| Latência p50 | 12.05 ms |
-| Latência p95 | 22.50 ms |
-| Latência p99 | 51.87 ms |
-| Latência min / max | 4.33 ms / 71.25 ms |
+| Total sent | 5,000 requests |
+| `202 Accepted` rate | 5,000 / 5,000 (**100.00%**) |
+| Failures / other HTTP statuses | 0 |
+| Total burst duration | 700.35 ms (0.700 s) |
+| Throughput | **7,139.31 req/s** |
+| Mean latency | 13.77 ms |
+| p50 latency | 12.05 ms |
+| p95 latency | 22.50 ms |
+| p99 latency | 51.87 ms |
+| Min / Max latency | 4.33 ms / 71.25 ms |
 
-No pipeline assíncrono, os **5.000 eventos** passaram pelo Redis Stream (`entries-read: 5000`, `pending: 0`, `lag: 0`) e foram compactados pelo Worker em **6 linhas de rollup** (2 janelas de 5 segundos × 3 métricas) persistidas na partição diária `telemetry_rollups_12_18`.
+Through the asynchronous pipeline, all **5,000 events** flowed through the Redis Stream (`entries-read: 5000`, `pending: 0`, `lag: 0`) and were compacted by the Worker into **6 rollup rows** (2 five-second windows × 3 metrics) persisted in the daily partition `telemetry_rollups_12_18`.
 
-### Validação de *Graceful Shutdown* (`SIGTERM`)
+### Graceful Shutdown Validation (`SIGTERM`)
 
-Em um burst separado de 300 eventos (`service_id: "graceful-proof"`), o Worker recebeu `SIGTERM` antes do vencimento da janela de 5 segundos:
+In a separate 300-event burst (`service_id: "graceful-proof"`), the Worker received `SIGTERM` before the 5-second flush window expired:
 
-- **Antes do `SIGTERM`:** `XPENDING = 300` no Redis e `0` eventos persistidos no PostgreSQL.
-- **Após o `SIGTERM` (exit code `0`):** `pending = 0` no Redis (`XACK` concluído após commit) e `300` eventos persistidos em `telemetry_rollups_12_18` com média exata `52.000000` (referência do burst: `52.000000`).
+- **Before `SIGTERM`:** `XPENDING = 300` in Redis and `0` persisted events in PostgreSQL.
+- **After `SIGTERM` (exit code `0`):** `pending = 0` in Redis (`XACK` completed after commit) and `300` events persisted in `telemetry_rollups_12_18` with exact average `52.000000` (burst reference: `52.000000`).
 
-### Prova de *Partition Pruning* e *Index Scan* (`EXPLAIN (ANALYZE, BUFFERS)`)
+### Partition Pruning & Index Scan Proof (`EXPLAIN (ANALYZE, BUFFERS)`)
 
-Para validar o plano de execução sob cardinalidade realista, a tabela particionada `telemetry_rollups` foi avaliada com **86.415 linhas de rollup** distribuídas nas 5 partições diárias (`17.280` linhas/dia em `telemetry_rollups_12_16` a `telemetry_rollups_12_20` para 10 outros serviços, preservando `service_id = 'auth'` exclusivamente com os 6 rollups gerados pelo burst de 5.000 eventos).
+To validate the query plan under realistic cardinality, the partitioned `telemetry_rollups` table was evaluated with **86,415 rollup rows** spread across the 5 daily partitions (`17,280` rows/day in `telemetry_rollups_12_16` through `telemetry_rollups_12_20` for 10 other services, keeping `service_id = 'auth'` exclusively with the 6 rollups generated by the 5,000-event burst).
 
-Query exata executada por `src/grpc/server.ts`:
+Exact query executed by `src/grpc/server.ts`:
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -113,7 +115,7 @@ WHERE service_id = 'auth'
   AND window_start BETWEEN 1797616400000 AND 1797620100000;
 ```
 
-Plano real retornado pelo PostgreSQL:
+Real execution plan returned by PostgreSQL:
 
 ```text
 Aggregate  (cost=8.31..8.33 rows=1 width=16) (actual time=0.019..0.019 rows=1 loops=1)
@@ -127,12 +129,12 @@ Planning Time: 0.335 ms
 Execution Time: 0.039 ms
 ```
 
-- **Partition Pruning confirmado:** somente `telemetry_rollups_12_18` foi acessada; as outras 4 partições populadas (`69.120` linhas) e `telemetry_rollups_default` foram eliminadas no planejamento.
-- **Index Scan confirmado:** uso direto do índice particionado derivado de `idx_telemetry_rollups_service_ts (service_id, window_start DESC)`, lendo apenas `3` páginas em buffer (`shared hit=3`) com `Execution Time: 0.039 ms`.
+- **Partition Pruning confirmed:** only `telemetry_rollups_12_18` was scanned; the other 4 populated partitions (`69,120` rows) and `telemetry_rollups_default` were pruned during planning.
+- **Index Scan confirmed:** direct lookup on the partition child index derived from `idx_telemetry_rollups_service_ts (service_id, window_start DESC)`, reading only `3` buffer pages (`shared hit=3`) with `Execution Time: 0.039 ms`.
 
-### Consistência Ponta a Ponta via Cliente gRPC (`GetMetrics`)
+### End-to-End Consistency via gRPC Client (`GetMetrics`)
 
-Referência calculada pelo `scripts/load-test.ts` durante o burst de 5.000 eventos:
+Checksum computed by `scripts/load-test.ts` during the 5,000-event burst:
 
 ```text
 service_id:           auth
@@ -142,7 +144,7 @@ expected_avg_value:   54.800000
 expected_errors:      250
 ```
 
-Retorno real do cliente gRPC (`npm run grpc:client`) consultando o mesmo serviço na última hora:
+Actual response returned by the gRPC client (`npm run grpc:client`) querying the same service over the last hour:
 
 ```text
 Resposta gRPC: { average_value: 54.8, total_events: 5000 }
@@ -150,109 +152,109 @@ Resposta gRPC: { average_value: 54.8, total_events: 5000 }
 
 ---
 
-## Estrutura do Projeto
+## Project Structure
 
 ```text
 PulseEngine/
-├── docker-compose.yml              # Redis e PostgreSQL 16
-├── docs/                           # Diagrama de arquitetura (architecture.png)
+├── docker-compose.yml              # Redis and PostgreSQL 16
+├── docs/                           # Architecture diagram (architecture.png)
 ├── proto/
-│   └── metrics.proto               # Contrato gRPC (MetricsService.GetMetrics)
+│   └── metrics.proto               # gRPC contract (MetricsService.GetMetrics)
 ├── scripts/
-│   └── load-test.ts                # Gerador de carga HTTP com métricas de latência e checksum E2E
+│   └── load-test.ts                # HTTP load generator with latency percentiles and E2E checksum
 └── src/
     ├── apps/
     │   ├── gateway/
-    │   │   └── server.ts           # API Fastify (POST /api/v1/telemetry -> Redis XADD)
+    │   │   └── server.ts           # Fastify API (POST /api/v1/telemetry -> Redis XADD)
     │   └── worker/
-    │       ├── batch-flusher.ts    # Agregação em memória por janela de 5s
-    │       └── consumer.ts         # Consumer Group Redis Streams + flush + XACK + graceful shutdown
+    │       ├── batch-flusher.ts    # In-memory aggregation over 5s windows
+    │       └── consumer.ts         # Redis Streams Consumer Group + flush + XACK + graceful shutdown
     ├── config/
-    │   ├── db.ts                   # Pool PostgreSQL (max, idleTimeoutMillis, connectionTimeoutMillis)
-    │   ├── env.ts                  # Validação de variáveis de ambiente com TypeBox
-    │   └── redis.ts                # Cliente ioredis
+    │   ├── db.ts                   # PostgreSQL Pool (max, idleTimeoutMillis, connectionTimeoutMillis)
+    │   ├── env.ts                  # Environment variable validation with TypeBox
+    │   └── redis.ts                # ioredis client
     ├── db/
-    │   └── rollupsRepository.ts    # Upsert em lote via UNNEST + ON CONFLICT DO UPDATE
+    │   └── rollupsRepository.ts    # Batch upsert via UNNEST + ON CONFLICT DO UPDATE
     ├── grpc/
-    │   ├── client.ts               # Cliente gRPC de teste (GetMetrics)
-    │   └── server.ts               # Servidor gRPC (porta 50051)
+    │   ├── client.ts               # Test gRPC client (GetMetrics)
+    │   └── server.ts               # gRPC server (port 50051)
     ├── schemas/
-    │   └── telemetry.schema.ts     # Schema TypeBox do payload de ingestão
+    │   └── telemetry.schema.ts     # TypeBox schema for ingestion payloads
     ├── scripts/
-    │   └── migrate.sql             # Tabela particionada, partições diárias e índice composto
+    │   └── migrate.sql             # Partitioned table, daily partitions, and composite index
     └── types/
-        └── index.ts                # Tipos de evento e bucket agregado
+        └── index.ts                # Event and aggregated bucket types
 ```
 
 ---
 
-## Como Rodar Localmente
+## Running Locally
 
-### Pré-requisitos
+### Prerequisites
 
-- Docker e Docker Compose
-- Node.js 22+ (testado em Node `v26.13.1`) e npm
+- Docker and Docker Compose
+- Node.js 22+ (tested on Node `v26.13.1`) and npm
 
-### 1. Instalar dependências e subir a infraestrutura
+### 1. Install dependencies and start infrastructure
 
 ```bash
 npm install
 docker compose up -d
 ```
 
-### 2. Aplicar a migration (tabela particionada, partições diárias e índice)
+### 2. Run the migration (partitioned table, daily partitions, and index)
 
 ```bash
 npm run db:migrate
 ```
 
-> **Nota:** `src/scripts/migrate.sql` cria partições diárias explícitas para a janela de datas configurada e uma partição `telemetry_rollups_default` como fallback caso você execute em datas fora desse intervalo.
+> **Note:** `src/scripts/migrate.sql` creates explicit daily partitions for the configured date window plus a `telemetry_rollups_default` fallback partition if you run outside that range.
 
-### 3. Compilar e subir os três processos (em terminais separados)
+### 3. Build and start the three processes (in separate terminals)
 
 ```bash
 npm run build
 ```
 
-**Terminal 1 — API de Ingestão (porta `3000`):**
+**Terminal 1 — Ingestion API (port `3000`):**
 
 ```bash
 npm start
-# ou em modo watch: npm run dev
+# or in watch mode: npm run dev
 ```
 
-**Terminal 2 — Worker Redis Streams → PostgreSQL:**
+**Terminal 2 — Redis Streams → PostgreSQL Worker:**
 
 ```bash
 node dist/apps/worker/consumer.js
-# ou em modo watch: npm run dev:worker
+# or in watch mode: npm run dev:worker
 ```
 
-**Terminal 3 — Servidor gRPC (porta `50051`):**
+**Terminal 3 — gRPC Server (port `50051`):**
 
 ```bash
 node dist/grpc/server.js
-# ou em modo watch: npm run dev:grpc
+# or in watch mode: npm run dev:grpc
 ```
 
-### 4. Executar o Load Test e validar via gRPC
+### 4. Run the Load Test and verify via gRPC
 
-**Terminal 4 — Disparar burst de 5.000 eventos (concorrência 100):**
+**Terminal 4 — Send a 5,000-event burst (concurrency 100):**
 
 ```bash
 npm run load-test
 ```
 
-Parâmetros opcionais via variáveis de ambiente:
+Optional environment variables:
 
 ```bash
 TOTAL_REQUESTS=3000 CONCURRENCY=50 SERVICE_ID=auth npm run load-test
 ```
 
-Aguarde a janela de flush de 5 segundos do Worker e consulte as métricas consolidadas via gRPC:
+Wait for the Worker's 5-second flush window and query the aggregated metrics over gRPC:
 
 ```bash
 npm run grpc:client
 ```
 
-O retorno `{ average_value, total_events }` deve bater exatamente com `expected_avg_value` e `expected_events` impressos ao final do `load-test`.
+The `{ average_value, total_events }` output should match `expected_avg_value` and `expected_events` printed at the end of `load-test`.
