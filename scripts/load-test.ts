@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 interface LoadTestConfig {
   url: string;
   totalRequests: number;
+  warmupRequests: number;
   concurrency: number;
   serviceId: string;
   metrics: string[];
@@ -12,6 +13,7 @@ interface LoadTestConfig {
 const config: LoadTestConfig = {
   url: process.env.API_URL ?? "http://127.0.0.1:3000/api/v1/telemetry",
   totalRequests: Number(process.env.TOTAL_REQUESTS ?? 5000),
+  warmupRequests: Number(process.env.WARMUP_REQUESTS ?? 1000),
   concurrency: Number(process.env.CONCURRENCY ?? 100),
   serviceId: process.env.SERVICE_ID ?? "auth",
   metrics: ["latency_ms", "cpu_usage", "memory_mb"],
@@ -71,6 +73,32 @@ async function run() {
   let minTimestamp = Number.POSITIVE_INFINITY;
   let maxTimestamp = 0;
   let nextIndex = 0;
+
+  if (config.warmupRequests > 0) {
+    console.log(
+      `Aquecendo API (warm-up): ${config.warmupRequests} requests | concorrência=${config.concurrency}...`
+    );
+    let warmupIndex = 0;
+    const warmupWorker = async () => {
+      while (true) {
+        const i = warmupIndex++;
+        if (i >= config.warmupRequests) break;
+        const payload = JSON.stringify({
+          service_id: "warmup",
+          metric_name: config.metrics[i % config.metrics.length],
+          value: 10.5,
+          status: 1,
+          timestamp: Date.now(),
+        });
+        try {
+          await sendTelemetry(payload);
+        } catch {
+          // ignore warmup errors
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: config.concurrency }, () => warmupWorker()));
+  }
 
   console.log(
     `Iniciando load test: ${config.totalRequests} requests | concorrência=${config.concurrency} | service_id=${config.serviceId} | alvo=${config.url}`

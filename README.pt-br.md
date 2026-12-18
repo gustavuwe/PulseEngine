@@ -63,48 +63,34 @@ Esta arquitetura adiciona componentes e complexidade operacional que não se jus
 
 ## Benchmarks & Provas Reais (Ambiente Local)
 
-Todos os dados abaixo foram coletados em execução real do pipeline completo na máquina local, sem estimativas ou extrapolações.
+Medido na mesma máquina local (API aquecida + `86.415` linhas de rollup distribuídas em 5 partições diárias).
 
-### Ambiente Testado
-
-- **SO:** Arch Linux (Kernel `7.2.15-arch1-1`, x86_64)
-- **CPU:** Intel Core i7-9750H @ 2.60GHz (6 cores / 12 threads)
-- **RAM:** 15 GiB
-- **Node.js:** `v26.13.1`
-- **PostgreSQL:** `16.16` (`postgres:16-alpine` em Docker)
-- **Redis:** `8.10.3` (`redis:alpine` em Docker)
-
-### Load Test da API de Ingestão (`scripts/load-test.ts`)
-
-Execução contra `node dist/apps/gateway/server.js` (`POST /api/v1/telemetry`), disparando 5.000 eventos para `service_id: "auth"` com concorrência `100` (HTTP keep-alive) e 3 métricas rotacionadas (`latency_ms`, `cpu_usage`, `memory_mb`):
-
-| Métrica | Resultado Real |
+| Métrica | Resultado |
 | :--- | :--- |
-| Total enviado | 5.000 requisições |
-| Taxa de `202 Accepted` | 5.000 / 5.000 (**100.00%**) |
-| Falhas / outros status HTTP | 0 |
-| Tempo total do burst | 700.35 ms (0.700 s) |
-| Throughput | **7.139,31 req/s** |
-| Latência média | 13.77 ms |
-| Latência p50 | 12.05 ms |
-| Latência p95 | 22.50 ms |
-| Latência p99 | 51.87 ms |
-| Latência min / max | 4.33 ms / 71.25 ms |
+| **Pico de Ingestão da API** (`autocannon`, 5s, `c=20`) | **16.849 req/s** (`avg 0.75 ms`, `p50: 1 ms` / `p99: 1 ms`) |
+| **Script E2E com Checksum** (`load-test.ts`, 5k + 1k warm-up, `c=20`) | **11.908 req/s** (`p50: 1.61 ms` / `p99: 3.39 ms`, 100% `202 Accepted`) |
+| **Compactação de Escrita** | `5.000` eventos brutos → **`6` linhas de rollup** |
+| **Query de Leitura (`EXPLAIN ANALYZE`)** | **`0.039 ms`** (Index Scan + Partition Pruning, `shared hit=3`) |
+| **Consistência gRPC E2E** | `5.000` eventos, média `54.8` (bate exatamente com o checksum do load test) |
+| **Graceful Shutdown (`SIGTERM`)** | `300` eventos em memória persistidos + `XACK` antes de encerrar (`0` pendentes) |
 
-No pipeline assíncrono, os **5.000 eventos** passaram pelo Redis Stream (`entries-read: 5000`, `pending: 0`, `lag: 0`) e foram compactados pelo Worker em **6 linhas de rollup** (2 janelas de 5 segundos × 3 métricas) persistidas na partição diária `telemetry_rollups_12_18`.
+<details>
+<summary><strong>Escala por concorrência, EXPLAIN ANALYZE e ambiente</strong></summary>
 
-### Validação de *Graceful Shutdown* (`SIGTERM`)
+**Ambiente:** Arch Linux (`7.2.15`), Intel i7-9750H (6C/12T), 15 GiB RAM, Node `v26.13.1`, PostgreSQL `16.16`, Redis `8.10.3`.
 
-Em um burst separado de 300 eventos (`service_id: "graceful-proof"`), o Worker recebeu `SIGTERM` antes do vencimento da janela de 5 segundos:
+| Ferramenta / Cenário | Concorrência | Throughput | Média | p50 | p95 / p97.5* | p99 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `autocannon` (5s, ~84k reqs) | 20 | **16.848,80 req/s** | 0.75 ms | 1 ms | 1 ms* | 1 ms |
+| `autocannon` (5s, ~79k reqs) | 50 | 15.888,00 req/s | 2.67 ms | 3 ms | 4 ms* | 4 ms |
+| `autocannon` (5s, ~80k reqs) | 100 | 16.026,40 req/s | 5.78 ms | 6 ms | 8 ms* | 9 ms |
+| `load-test.ts` (5k + 1k warm-up) | 20 | **11.907,54 req/s** | 1.66 ms | 1.61 ms | 2.69 ms | 3.39 ms |
+| `load-test.ts` (5k + 1k warm-up) | 50 | 11.334,06 req/s | 4.38 ms | 4.26 ms | 7.19 ms | 9.04 ms |
+| `load-test.ts` (5k + 1k warm-up) | 100 | 11.115,46 req/s | 8.93 ms | 8.87 ms | 11.78 ms | 17.94 ms |
 
-- **Antes do `SIGTERM`:** `XPENDING = 300` no Redis e `0` eventos persistidos no PostgreSQL.
-- **Após o `SIGTERM` (exit code `0`):** `pending = 0` no Redis (`XACK` concluído após commit) e `300` eventos persistidos em `telemetry_rollups_12_18` com média exata `52.000000` (referência do burst: `52.000000`).
+<sub>* `load-test.ts` reporta `p95`; `autocannon` reporta `p97.5`. Latência isolada do `XADD` sequencial via `ioredis` (1.000 ops): `0.089 ms` média (`p50: 0.078 ms`, `p99: 0.217 ms`).</sub>
 
-### Prova de *Partition Pruning* e *Index Scan* (`EXPLAIN (ANALYZE, BUFFERS)`)
-
-Para validar o plano de execução sob cardinalidade realista, a tabela particionada `telemetry_rollups` foi avaliada com **86.415 linhas de rollup** distribuídas nas 5 partições diárias (`17.280` linhas/dia em `telemetry_rollups_12_16` a `telemetry_rollups_12_20` para 10 outros serviços, preservando `service_id = 'auth'` exclusivamente com os 6 rollups gerados pelo burst de 5.000 eventos).
-
-Query exata executada por `src/grpc/server.ts`:
+A single-thread do Node.js satura em ~20 conexões (~16,8k req/s); acima disso, o aumento de concorrência se converte diretamente em fila no event loop (Lei de Little: `W = L / λ`).
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -115,40 +101,19 @@ WHERE service_id = 'auth'
   AND window_start BETWEEN 1797616400000 AND 1797620100000;
 ```
 
-Plano real retornado pelo PostgreSQL:
-
 ```text
 Aggregate  (cost=8.31..8.33 rows=1 width=16) (actual time=0.019..0.019 rows=1 loops=1)
   Buffers: shared hit=3
   ->  Index Scan using telemetry_rollups_12_18_service_id_window_start_idx on telemetry_rollups_12_18 telemetry_rollups  (cost=0.29..8.31 rows=1 width=12) (actual time=0.014..0.016 rows=6 loops=1)
         Index Cond: ((service_id = 'auth'::text) AND (window_start >= '1797616400000'::bigint) AND (window_start <= '1797620100000'::bigint))
         Buffers: shared hit=3
-Planning:
-  Buffers: shared hit=49
 Planning Time: 0.335 ms
 Execution Time: 0.039 ms
 ```
 
-- **Partition Pruning confirmado:** somente `telemetry_rollups_12_18` foi acessada; as outras 4 partições populadas (`69.120` linhas) e `telemetry_rollups_default` foram eliminadas no planejamento.
-- **Index Scan confirmado:** uso direto do índice particionado derivado de `idx_telemetry_rollups_service_ts (service_id, window_start DESC)`, lendo apenas `3` páginas em buffer (`shared hit=3`) com `Execution Time: 0.039 ms`.
+Somente `telemetry_rollups_12_18` foi consultada; as outras 4 partições populadas (`69.120` linhas) foram podadas no planejamento.
 
-### Consistência Ponta a Ponta via Cliente gRPC (`GetMetrics`)
-
-Referência calculada pelo `scripts/load-test.ts` durante o burst de 5.000 eventos:
-
-```text
-service_id:           auth
-intervalo (epoch ms): 1797620004621 .. 1797620005316
-expected_events:      5000
-expected_avg_value:   54.800000
-expected_errors:      250
-```
-
-Retorno real do cliente gRPC (`npm run grpc:client`) consultando o mesmo serviço na última hora:
-
-```text
-Resposta gRPC: { average_value: 54.8, total_events: 5000 }
-```
+</details>
 
 ---
 
